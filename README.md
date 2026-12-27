@@ -43,6 +43,22 @@ Claude와 함께 만들고, 직접 사용하면서 문제를 찾아 고쳤습니
 | Fix / Check Hangul Filename | Finder 제어 |
 | Import SD Card | `import-sd.sh`의 `LIBRARY`를 본인 외장하드 경로로 수정 |
 
+## 추천 단축키·별칭
+
+제가 쓰면서 편했던 구성을 바탕으로 한 **추천값**입니다. 꼭 따를 필요는 없으니 본인에게 편한 키로 바꿔 쓰세요.
+
+| 도구 | 단축키 | 별칭 |
+|---|---|---|
+| Clean Mode | `⌃⌥⌘C` | 청소 |
+| Screen OCR | `⌃⌥⌘O` | - |
+| Screen Translate | `⌃⌥⌘T` | 번역 |
+| Fix Hangul Filename | `⌃⌥⌘H` | 한글 |
+| Check Hangul Filename | `⌃⌥⌘J` | - |
+| Import SD Card | - | sd |
+| Kill Port | - | 포트 |
+
+Raycast 설정의 Script Commands에서 지정합니다.
+
 ## 주의
 
 - **Screen Translate**는 인식한 글자를 구글의 비공식 번역 주소로 보냅니다. 민감한 내용에는 사용하지 마세요.
