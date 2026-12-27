@@ -1,5 +1,7 @@
 # raycast-scripts
 
+한국어 | [English](README.en.md)
+
 맥을 쓰면서 반복되거나 불편했던 일을 [Raycast Script Commands](https://manual.raycast.com/script-commands)로 만든 도구 모음입니다.
 Claude와 함께 만들고, 직접 사용하면서 문제를 찾아 고쳤습니다.
 
