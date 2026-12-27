@@ -1,0 +1,50 @@
+# raycast-scripts
+
+맥을 쓰면서 반복되거나 불편했던 일을 [Raycast Script Commands](https://manual.raycast.com/script-commands)로 만든 도구 모음입니다.
+Claude와 함께 만들고, 직접 사용하면서 문제를 찾아 고쳤습니다.
+
+`macOS` · `Bash` · `Python` · `Swift` · `AppleScript`
+
+## 도구
+
+| 도구 | 불편했던 것 | 만든 것 |
+|---|---|---|
+| Import SD Card | SD카드 사진을 손으로 옮기고 분류하기 번거로움 | 새 사진·영상만 외장하드에 날짜별로 복사 |
+| Clean Mode | 노트북 키보드·스크린을 청소할 때 키가 잘못 눌림 | 검은 화면에 60초 타이머를 띄우고 키보드 입력 차단 |
+| Screen OCR | 이미지·영상 속 글자는 드래그로 선택해 복사할 수 없음 | 드래그한 영역의 글자(한글·영어)를 클립보드에 복사 |
+| Screen Translate | 이미지 속 외국어를 번역하기 번거로움 | 드래그한 영역을 번역해 창으로 표시 (외국어→한국어, 한국어→영어) |
+| Fix Hangul Filename | 맥에서 만든 한글 파일명이 윈도우에서 자소 분리됨 | 파일명을 완성형(NFC)으로 변경 |
+| Check Hangul Filename | 분리된 파일이 있는지 알기 어려움 | 분리형 파일명 검사 |
+| Kill Port | 서버를 다시 켤 때 포트가 이미 사용 중이라 실행 실패 | 해당 포트의 서버 프로세스 종료 (기본 8080, 3000, 5173) |
+
+## 만들면서 고친 것
+
+- **Import SD Card**: 처음에는 실행에 약 1분이 걸렸습니다. 카드별로 마지막 촬영 시각을 기억해 그 이후 파일만 후보로 뽑고, 기록과 한 번에 대조하도록 바꿔 빨라졌습니다. SD카드의 파일은 지우거나 수정하지 않습니다.
+- **Clean Mode**: 전원 버튼으로도 해제되도록, 실제 맥북에서 들어오는 시스템 이벤트 값을 확인해 반영했습니다.
+
+## 설치
+
+1. 저장소를 내려받습니다.
+2. Swift 도구를 빌드합니다. (Xcode Command Line Tools 필요)
+
+   ```bash
+   mkdir -p ~/.local/bin
+   swiftc -O swift/cleanmode.swift -o ~/.local/bin/cleanmode
+   swiftc -O swift/ocr.swift -o ~/.local/bin/ocr
+   ```
+
+3. Raycast 설정에서 `scripts` 폴더를 Script Directory로 추가합니다.
+4. 처음 실행할 때 요청되는 권한을 허용합니다.
+
+| 도구 | 필요한 권한·설정 |
+|---|---|
+| Clean Mode | 손쉬운 사용 |
+| Screen OCR, Screen Translate | 화면 기록 |
+| Fix / Check Hangul Filename | Finder 제어 |
+| Import SD Card | `import-sd.sh`의 `LIBRARY`를 본인 외장하드 경로로 수정 |
+
+## 주의
+
+- **Screen Translate**는 인식한 글자를 구글의 비공식 번역 주소로 보냅니다. 민감한 내용에는 사용하지 마세요.
+- **Kill Port**는 확인 창 없이 프로세스를 종료합니다.
+- **Clean Mode**는 60초가 지나거나 `⌃⌥⌘C`, 전원 버튼을 누르면 해제됩니다.
