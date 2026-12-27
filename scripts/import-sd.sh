@@ -8,7 +8,7 @@
 # @raycast.argument1 { "type": "text", "placeholder": "비워두기 / 기록만 / 전체확인", "optional": true }
 
 # SD카드의 사진·영상 중 "아직 안 가져온 것만" 외장하드로 복사한다. (SD카드 파일은 지우지 않음)
-#   결과: LIBRARY/연도/연도-월-일/원본/RAW, JPG, 영상 (있는 종류의 폴더만 생성)
+#   결과: LIBRARY/연도/연도-월-일/원본/RAW, JPG, HEIF, 영상 (있는 종류의 폴더만 생성)
 #   연도·날짜 폴더는 각 파일의 촬영 시각으로 자동 결정되므로 해가 바뀌어도 수정할 필요 없음.
 #
 # 빠르게 거르는 2단계
@@ -63,14 +63,19 @@ if [ ! -d "$LIBRARY" ]; then
   echo "외장하드가 연결 안 돼 있어 (${LIBRARY})"
   exit 1
 fi
-touch "$LOG" "$MARKS"
+if ! touch "$LOG" "$MARKS" 2>/dev/null; then
+  echo "외장하드에 쓸 수 없어 (${LIBRARY})"
+  exit 1
+fi
 
 NOW=$(date +%s)
 TMP_REF="${TMPDIR:-/tmp}/import-sd-ref.$$"
-trap 'rm -f "$TMP_REF"' EXIT
+TMP_LIST="${TMPDIR:-/tmp}/import-sd-list.$$"
+trap 'rm -f "$TMP_REF" "$TMP_LIST"' EXIT
 
 found_card=0
-raw=0; jpg=0; vid=0; done_cnt=0; fail=0; logged=0; quick=0
+raw=0; jpg=0; heif=0; vid=0; done_cnt=0; fail=0; logged=0; quick=0
+read_err=0; unknown=0; unknown_ext=""
 
 for vol in /Volumes/*; do
   [ -d "$vol/DCIM" ] || continue
@@ -98,15 +103,23 @@ for vol in /Volumes/*; do
   # ---- 2단계: 후보를 장부와 한 번에 대조 ----
   # find가 파일 정보를 한꺼번에 뽑고(stat을 파일마다 따로 실행하지 않음),
   # awk가 장부를 한 번만 읽어서 새 파일만 골라낸다.
-  # 출력: 종류<TAB>촬영시각<TAB>크기<TAB>경로   /  마지막 줄: #STAT<TAB>건너뜀<TAB>최신촬영시각
+  # 출력: 종류<TAB>촬영시각<TAB>크기<TAB>경로
+  # 마지막 줄: #STAT<TAB>건너뜀<TAB>최신촬영시각<TAB>모르는형식수<TAB>모르는확장자
+  # 카드를 끝까지 읽지 못하면 "새 파일 없음"으로 착각하지 않도록 따로 표시한다.
+  if ! find "${dirs[@]}" -type f ! -name '.*' "${newer[@]}" -exec stat "${STAT_FMT[@]}" {} + > "$TMP_LIST" 2>/dev/null; then
+    read_err=1
+    card_fail=1
+  fi
   result=$(
-    find "${dirs[@]}" -type f ! -name '.*' "${newer[@]}" -exec stat "${STAT_FMT[@]}" {} + 2>/dev/null |
     awk -F'|' -v now="$NOW" -v vdir="$VIDEO_DIR" -v logf="$LOG" '
       BEGIN {
         split("arw cr2 cr3 nef nrw raf dng orf rw2 pef srw", a, " "); for (i in a) kind[a[i]] = "RAW"
         split("jpg jpeg", a, " ");                                    for (i in a) kind[a[i]] = "JPG"
+        split("heic heif hif", a, " ");                               for (i in a) kind[a[i]] = "HEIF"
         split("mp4 mov mts m2ts avi mxf 3gp", a, " ");                for (i in a) kind[a[i]] = vdir
-        skipped = 0; maxm = 0
+        # 카메라가 만드는 관리용 파일은 모르는 형식으로 세지 않음
+        split("thm lrv xml dat ctg bin bdm cpi mpl ind db ini txt xmp", a, " "); for (i in a) junk[a[i]] = 1
+        skipped = 0; maxm = 0; unk = 0; exts = ""
       }
       FILENAME == logf { seen[$0] = 1; next }       # 장부 읽기
       {
@@ -114,17 +127,27 @@ for vol in /Volumes/*; do
         path = substr($0, length($1) + length($2) + 3)
         n = split(path, parts, "/"); base = parts[n]
         e = base; sub(/^.*\./, "", e); e = tolower(e)
-        if (!(e in kind)) next                       # 사진·영상이 아니면 무시
+        if (!(e in kind)) {                          # 사진·영상이 아니면 가져오지 않되, 모르는 형식은 알림
+          if (!(e in junk)) { unk++; if (!(e in seen_ext)) { seen_ext[e] = 1; exts = exts (exts == "" ? "" : ",") e } }
+          next
+        }
         if (mtime <= now + 86400 && mtime > maxm) maxm = mtime   # 미래 시각(시계 오류)은 기준에서 제외
         if ((base "|" size "|" mtime) in seen) { skipped++; next }
         printf "%s\t%s\t%s\t%s\n", kind[e], mtime, size, path
       }
-      END { printf "#STAT\t%d\t%d\n", skipped, maxm }
-    ' "$LOG" -
+      END { printf "#STAT\t%d\t%d\t%d\t%s\n", skipped, maxm, unk, exts }
+    ' "$LOG" "$TMP_LIST"
   )
 
   stat_line=$(printf '%s\n' "$result" | tail -n 1)
-  IFS=$'\t' read -r _ c_skip c_max <<< "$stat_line"
+  IFS=$'\t' read -r tag c_skip c_max c_unk c_exts <<< "$stat_line"
+  if [ "$tag" != "#STAT" ]; then   # 대조가 중간에 실패한 경우
+    read_err=1; card_fail=1; c_skip=0; c_max=0; c_unk=0; c_exts=""
+  fi
+  if [ "$c_unk" -gt 0 ]; then
+    unknown=$((unknown + c_unk))
+    unknown_ext="${unknown_ext:+${unknown_ext},}${c_exts}"
+  fi
   done_cnt=$((done_cnt + c_skip))
 
   # ---- 새 파일만 처리 ----
@@ -145,21 +168,23 @@ for vol in /Volumes/*; do
     dest_dir="$LIBRARY/$year/$day/$ORIG_NAME/$kind"
     target="$dest_dir/$base"
 
-    # 장부엔 없지만 같은 이름·같은 크기 파일이 이미 있으면 가져온 것으로 간주
-    if [ -e "$target" ] && [ "$(file_size "$target")" = "$size" ]; then
-      echo "$key" >> "$LOG"
-      done_cnt=$((done_cnt+1))
-      continue
-    fi
-
-    # 같은 이름의 다른 파일이 있으면 _1, _2를 붙여 덮어쓰기 방지
+    # 같은 이름의 파일이 이미 있을 때
+    #   내용까지 같으면 가져온 것으로 간주하고, 다르면 _1, _2를 붙여 덮어쓰기 방지
+    #   (크기만 비교하면 무압축 RAW처럼 크기가 똑같은 다른 사진을 놓칠 수 있음)
+    same=0
     stem="${base%.*}"
     orig_ext="${base##*.}"
     n=1
     while [ -e "$target" ]; do
+      if [ "$(file_size "$target")" = "$size" ] && cmp -s "$f" "$target"; then same=1; break; fi
       target="$dest_dir/${stem}_${n}.${orig_ext}"
       n=$((n+1))
     done
+    if [ "$same" -eq 1 ]; then
+      echo "$key" >> "$LOG"
+      done_cnt=$((done_cnt+1))
+      continue
+    fi
 
     # 임시 이름(.part)으로 복사 → 크기 확인 → 제 이름으로 변경
     mkdir -p "$dest_dir"
@@ -169,6 +194,7 @@ for vol in /Volumes/*; do
       case "$kind" in
         RAW) raw=$((raw+1)) ;;
         JPG) jpg=$((jpg+1)) ;;
+        HEIF) heif=$((heif+1)) ;;
         *)   vid=$((vid+1)) ;;
       esac
     else
@@ -193,20 +219,27 @@ done
 
 # 결과 알림 (변수 바로 뒤에 한글이 올 땐 반드시 ${ } 로 감싸기)
 t="${SECONDS}초"
+got="RAW ${raw} / JPG ${jpg}"
+[ "$heif" -gt 0 ] && got="${got} / HEIF ${heif}"
+got="${got} / 영상 ${vid}"
+[ "$unknown" -gt 0 ] && t="${t} · ⚠️ 모르는 형식 ${unknown}개는 안 가져옴 (${unknown_ext})"
 if [ "$found_card" -eq 0 ]; then
   echo "SD카드를 못 찾았어 (DCIM 폴더가 있는 드라이브가 없음)"
+  exit 1
+elif [ "$read_err" -eq 1 ]; then
+  echo "⚠️ 카드를 끝까지 못 읽었어. 포맷하지 말고 다시 실행해줘 (${got} 가져옴) · ${t}"
   exit 1
 elif [ "$MODE" = "baseline" ]; then
   echo "기록만: ${logged}개를 가져온 것으로 표시함 (이미 기록된 ${done_cnt}개) · ${t}"
 elif [ "$fail" -gt 0 ]; then
-  echo "RAW ${raw} / JPG ${jpg} / 영상 ${vid} 가져옴, ${fail}개 실패. 다시 실행해줘 · ${t}"
+  echo "${got} 가져옴, ${fail}개 실패. 다시 실행해줘 · ${t}"
   exit 1
-elif [ $((raw + jpg + vid)) -eq 0 ]; then
+elif [ $((raw + jpg + heif + vid)) -eq 0 ]; then
   if [ "$quick" -eq 1 ]; then
     echo "새로 가져올 파일 없음 · ${t}"
   else
     echo "새로 가져올 파일 없음 (이미 ${done_cnt}개 가져옴) · ${t}"
   fi
 else
-  echo "RAW ${raw} / JPG ${jpg} / 영상 ${vid} 가져옴 · ${t}"
+  echo "${got} 가져옴 · ${t}"
 fi

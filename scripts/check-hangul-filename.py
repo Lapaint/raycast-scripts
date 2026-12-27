@@ -78,7 +78,7 @@ for p in paths:
             for n in sorted(dirs):
                 check(n, os.path.join(rel_root, n) + "/")
             for n in sorted(files):
-                if n != ".DS_Store":
+                if n != ".DS_Store" and not n.startswith("._"):
                     check(n, os.path.join(rel_root, n))
 
 # 결과 출력

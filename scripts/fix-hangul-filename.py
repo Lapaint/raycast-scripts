@@ -62,12 +62,18 @@ def fix(path):
     """이름이 NFD면 NFC로 변경. 같은 이름으로 취급되는 문제를 피하려고 임시 이름을 거쳐서 변경"""
     global fixed, failed
     directory, name = os.path.split(path)
+    # macOS가 외장 드라이브에 만드는 숨김 파일은 본 파일을 따라 움직이므로 건드리지 않음
+    if name.startswith("._") or name == ".DS_Store":
+        return
     target = nfc(name)
     if target == name:
         return
     tmp = os.path.join(directory, f".nfc-tmp-{uuid.uuid4().hex}")
     try:
         os.rename(path, tmp)
+        # 비켜둔 뒤에도 같은 이름이 있으면 다른 파일이므로 덮어쓰지 않음
+        if os.path.lexists(os.path.join(directory, target)):
+            raise FileExistsError(target)
         os.rename(tmp, os.path.join(directory, target))
         fixed += 1
     except OSError:
