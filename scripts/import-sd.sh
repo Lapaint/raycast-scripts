@@ -5,27 +5,30 @@
 # @raycast.mode compact
 # @raycast.icon 💾
 # @raycast.packageName Photo
-# @raycast.argument1 { "type": "text", "placeholder": "비워두기 / 기록만 / 전체확인", "optional": true }
+# @raycast.argument1 { "type": "text", "placeholder": "비워두기 / 기록만 / 빠르게", "optional": true }
 
 # SD카드의 사진·영상 중 "아직 안 가져온 것만" 외장하드로 복사한다. (SD카드 파일은 지우지 않음)
 #   결과: LIBRARY/연도/연도-월-일/원본/RAW, JPG, HEIF, 영상 (있는 종류의 폴더만 생성)
 #   연도·날짜 폴더는 각 파일의 촬영 시각으로 자동 결정되므로 해가 바뀌어도 수정할 필요 없음.
 #
-# 빠르게 거르는 2단계
-#   1단계: 카드마다 "마지막으로 가져온 촬영 시각"을 기억해 두고, 그 이후 파일만 후보로 뽑는다.
-#          (여유 시간 MARGIN_MIN 만큼 앞당겨서 뽑음. 처음 보는 카드면 전체가 후보)
-#   2단계: 후보를 장부(.imported-log.txt)와 한 번에 대조해서 새 파일만 남긴다.
+# 진행 순서
+#   1) 카드 전체를 장부(.imported-log.txt)와 한 번에 대조해서 새 파일만 남긴다.
+#   2) 외장하드 용량이 충분한지 확인한다.
+#   3) 복사한다. 진행도는 상단바(sdprogress)에 표시하고, 끝나면 맥 알림을 보낸다.
+#      복사 중에는 맥이 자동으로 잠자지 않게 하고, 중복 실행은 막는다.
 #
 # 입력칸
-#   비워두기  : 평소 가져오기
+#   비워두기  : 평소 가져오기 (카드 전체 확인)
 #   기록만    : 복사 없이 카드의 파일을 전부 "가져온 것"으로 표시
-#   전체확인  : 1단계를 건너뛰고 카드 전체를 장부와 대조 (카메라 시계가 틀렸을 때 등)
+#   빠르게    : 카드별 마지막 촬영 시각 이후 파일만 확인 (카메라 시계가 틀리면 놓칠 수 있음)
 
 # ===== 설정 (필요하면 여기만 바꾸기) =====
 LIBRARY="/Volumes/SAMSUNG/01_사진"   # 2026, 2027 같은 연도 폴더가 들어있는 상위 폴더
 CUTOFF_HOUR=0                        # 이 시각 이전에 찍은 사진은 전날 폴더로 (0이면 끔)
 AUTO_EJECT=0                         # 1이면 가져온 뒤 SD카드를 자동으로 꺼냄
-MARGIN_MIN=60                        # 1단계에서 기준 시각보다 몇 분 앞부터 후보로 볼지
+MARGIN_MIN=60                        # "빠르게"에서 기준 시각보다 몇 분 앞부터 볼지
+MIN_FREE_MB=500                      # 복사 후에도 외장하드에 남겨둘 최소 여유 공간
+PROGRESS_BIN="$HOME/.local/bin/sdprogress"   # 상단바 표시 프로그램 (없어도 복사는 됨)
 # ========================================
 
 ORIG_NAME="원본"
@@ -35,8 +38,8 @@ MARKS="$LIBRARY/.import-marks.txt"   # 카드별 기준 시각: 카드ID|촬영�
 
 MODE="normal"
 case "$1" in
-  기록만|log)    MODE="baseline" ;;
-  전체확인|full) MODE="full" ;;
+  기록만|log)   MODE="baseline" ;;
+  빠르게|quick) MODE="quick" ;;
 esac
 
 # macOS / 리눅스 양쪽에서 동작하도록 명령 분기
@@ -69,13 +72,57 @@ if ! touch "$LOG" "$MARKS" 2>/dev/null; then
 fi
 
 NOW=$(date +%s)
-TMP_REF="${TMPDIR:-/tmp}/import-sd-ref.$$"
-TMP_LIST="${TMPDIR:-/tmp}/import-sd-list.$$"
-trap 'rm -f "$TMP_REF" "$TMP_LIST"' EXIT
+TMP="${TMPDIR:-/tmp}"; TMP="${TMP%/}"
+TMP_REF="$TMP/import-sd-ref.$$"
+TMP_LIST="$TMP/import-sd-list.$$"
+STATE="$TMP/import-sd.state"         # 상단바 프로그램이 읽는 진행 상황
+LOCK="$TMP/import-sd.lock"           # 중복 실행 방지
+
+# 2) 이미 실행 중이면 진행도만 알려주고 종료 (비정상 종료로 남은 잠금은 무시)
+running_pid() {
+  local p
+  p=$(cat "$LOCK/pid" 2>/dev/null)
+  [ -n "$p" ] && ps -p "$p" -o command= 2>/dev/null | grep -q 'import-sd' && echo "$p"
+}
+if ! mkdir "$LOCK" 2>/dev/null; then
+  [ -s "$LOCK/pid" ] || sleep 1      # 방금 시작한 쪽이 PID를 적을 시간
+  if [ -n "$(running_pid)" ]; then
+    pct=$(awk -F= '{v[$1] = $2} END {if (v["phase"] == "copy" && v["total_bytes"] > 0) printf " (%d%%)", v["done_bytes"] * 100 / v["total_bytes"]}' "$STATE" 2>/dev/null)
+    echo "이미 가져오는 중이야${pct}. 끝날 때까지 기다려줘"
+    exit 1
+  fi
+  rm -rf "$LOCK"
+  if ! mkdir "$LOCK" 2>/dev/null; then echo "이미 가져오는 중이야. 끝날 때까지 기다려줘"; exit 1; fi
+fi
+echo "$$" > "$LOCK/pid"
+rm -f "$STATE"
+trap 'rm -rf "$TMP_REF" "$TMP_LIST" "$LOCK"' EXIT
+
+# 중단 요청(상단바의 "중단")을 받으면 복사 중이던 cp를 멈춘다
+cancelled=0
+cp_pid=""
+trap 'cancelled=1; [ -n "$cp_pid" ] && kill "$cp_pid" 2>/dev/null' TERM INT HUP
+
+# 진행 상황 기록 (프로그램을 새로 띄우지 않는 bash 내장 명령만 사용)
+total_bytes=0; total_files=0; done_bytes=0; done_files=0
+write_state() {   # 단계 메시지 파일이름 임시파일 크기
+  printf 'phase=%s\nmessage=%s\ntotal_bytes=%s\ndone_bytes=%s\ntotal_files=%s\ndone_files=%s\nname=%s\npart=%s\nsize=%s\nend=1\n' \
+    "$1" "$2" "$total_bytes" "$done_bytes" "$total_files" "$done_files" "$3" "$4" "$5" > "$STATE"
+}
+
+notify() {   # 제목 내용 소리
+  [ "$(uname)" = "Darwin" ] || return 0
+  osascript -e 'on run argv' \
+    -e 'display notification (item 2 of argv) with title (item 1 of argv) sound name (item 3 of argv)' \
+    -e 'end run' "$1" "$2" "$3" >/dev/null 2>&1
+}
 
 found_card=0
 raw=0; jpg=0; heif=0; vid=0; done_cnt=0; fail=0; logged=0; quick=0
 read_err=0; unknown=0; unknown_ext=""
+cards=(); card_ids=(); card_marks=(); card_maxes=(); card_fails=(); card_results=()
+
+# ========== 3) 카드를 읽고 새 파일 고르기 ==========
 
 for vol in /Volumes/*; do
   [ -d "$vol/DCIM" ] || continue
@@ -89,22 +136,22 @@ for vol in /Volumes/*; do
     [ -d "$d" ] && dirs+=("$d")
   done
 
-  # ---- 1단계: 기준 시각 이후 파일만 후보로 ----
+  # ---- "빠르게"일 때만: 기준 시각 이후 파일만 후보로 ----
   cid=$(card_id "$vol")
   mark=$(awk -F'|' -v id="$cid" '$1 == id {m = $2} END {print m}' "$MARKS")
   newer=()
-  if [ "$MODE" = "normal" ] && [ -n "$mark" ]; then
+  if [ "$MODE" = "quick" ] && [ -n "$mark" ]; then
     ref=$((mark - MARGIN_MIN * 60))
     touch -t "$(fmt_date "$ref" "%Y%m%d%H%M.%S")" "$TMP_REF"
     newer=(-newer "$TMP_REF")
     quick=1
   fi
 
-  # ---- 2단계: 후보를 장부와 한 번에 대조 ----
+  # ---- 장부와 한 번에 대조 ----
   # find가 파일 정보를 한꺼번에 뽑고(stat을 파일마다 따로 실행하지 않음),
   # awk가 장부를 한 번만 읽어서 새 파일만 골라낸다.
   # 출력: 종류<TAB>촬영시각<TAB>크기<TAB>경로
-  # 마지막 줄: #STAT<TAB>건너뜀<TAB>최신촬영시각<TAB>모르는형식수<TAB>모르는확장자
+  # 마지막 줄: #STAT<TAB>건너뜀<TAB>최신촬영시각<TAB>모르는형식수<TAB>새파일수<TAB>새파일용량<TAB>모르는확장자
   # 카드를 끝까지 읽지 못하면 "새 파일 없음"으로 착각하지 않도록 따로 표시한다.
   if ! find "${dirs[@]}" -type f ! -name '.*' "${newer[@]}" -exec stat "${STAT_FMT[@]}" {} + > "$TMP_LIST" 2>/dev/null; then
     read_err=1
@@ -119,7 +166,7 @@ for vol in /Volumes/*; do
         split("mp4 mov mts m2ts avi mxf 3gp", a, " ");                for (i in a) kind[a[i]] = vdir
         # 카메라가 만드는 관리용 파일은 모르는 형식으로 세지 않음
         split("thm lrv xml dat ctg bin bdm cpi mpl ind db ini txt xmp", a, " "); for (i in a) junk[a[i]] = 1
-        skipped = 0; maxm = 0; unk = 0; exts = ""
+        skipped = 0; maxm = 0; unk = 0; exts = ""; newn = 0; newb = 0
       }
       FILENAME == logf { seen[$0] = 1; next }       # 장부 읽기
       {
@@ -133,27 +180,65 @@ for vol in /Volumes/*; do
         }
         if (mtime <= now + 86400 && mtime > maxm) maxm = mtime   # 미래 시각(시계 오류)은 기준에서 제외
         if ((base "|" size "|" mtime) in seen) { skipped++; next }
+        newn++; newb += size
         printf "%s\t%s\t%s\t%s\n", kind[e], mtime, size, path
       }
-      END { printf "#STAT\t%d\t%d\t%d\t%s\n", skipped, maxm, unk, exts }
+      END { printf "#STAT\t%d\t%d\t%d\t%d\t%.0f\t%s\n", skipped, maxm, unk, newn, newb, exts }
     ' "$LOG" "$TMP_LIST"
   )
 
   stat_line=$(printf '%s\n' "$result" | tail -n 1)
-  IFS=$'\t' read -r tag c_skip c_max c_unk c_exts <<< "$stat_line"
+  IFS=$'\t' read -r tag c_skip c_max c_unk c_new c_bytes c_exts <<< "$stat_line"
   if [ "$tag" != "#STAT" ]; then   # 대조가 중간에 실패한 경우
-    read_err=1; card_fail=1; c_skip=0; c_max=0; c_unk=0; c_exts=""
+    read_err=1; card_fail=1; c_skip=0; c_max=0; c_unk=0; c_new=0; c_bytes=0; c_exts=""
   fi
   if [ "$c_unk" -gt 0 ]; then
     unknown=$((unknown + c_unk))
     unknown_ext="${unknown_ext:+${unknown_ext},}${c_exts}"
   fi
   done_cnt=$((done_cnt + c_skip))
+  total_files=$((total_files + c_new))
+  total_bytes=$((total_bytes + c_bytes))
 
-  # ---- 새 파일만 처리 ----
+  cards+=("$vol"); card_ids+=("$cid"); card_marks+=("$mark")
+  card_maxes+=("$c_max"); card_fails+=("$card_fail"); card_results+=("$result")
+done
+
+# ========== 4) 복사 준비 ==========
+copying=0
+if [ "$MODE" != "baseline" ] && [ "$total_files" -gt 0 ] && [ "$cancelled" -eq 0 ]; then
+  # 용량 확인
+  free_mb=$(df -Pk "$LIBRARY" | awk 'NR == 2 {printf "%d", $4 / 1024}')
+  need_mb=$((total_bytes / 1048576 + MIN_FREE_MB))
+  if [ -n "$free_mb" ] && [ "$free_mb" -lt "$need_mb" ]; then
+    lack=$(awk -v m=$((need_mb - free_mb)) 'BEGIN {printf "%.1f", m / 1024}')
+    echo "외장하드 공간이 ${lack}GB 부족해. 복사를 시작하지 않았어 (새 파일 ${total_files}개)"
+    exit 1
+  fi
+
+  copying=1
+  write_state copy "" "" "" 0
+
+  # 복사하는 동안 자동 잠자기 방지 (이 스크립트가 끝나면 같이 끝남)
+  command -v caffeinate >/dev/null && { caffeinate -i -w $$ >/dev/null 2>&1 & disown $!; }
+
+  # 상단바 표시 (이전 완료 표시가 남아 있으면 교체)
+  if [ -x "$PROGRESS_BIN" ]; then
+    pkill -x sdprogress 2>/dev/null
+    "$PROGRESS_BIN" "$STATE" $$ >/dev/null 2>&1 &
+    disown $!
+  fi
+fi
+
+# ========== 5) 새 파일 처리 ==========
+for ((i = 0; i < ${#cards[@]}; i++)); do
+  vol="${cards[$i]}"; cid="${card_ids[$i]}"; mark="${card_marks[$i]}"
+  c_max="${card_maxes[$i]}"; card_fail="${card_fails[$i]}"
+
   while IFS=$'\t' read -r kind mtime size f; do
     [ "$kind" = "#STAT" ] && continue
     [ -z "$f" ] && continue
+    if [ "$cancelled" -eq 1 ]; then card_fail=1; break; fi
     base="${f##*/}"
     key="${base}|${size}|${mtime}"
 
@@ -183,12 +268,25 @@ for vol in /Volumes/*; do
     if [ "$same" -eq 1 ]; then
       echo "$key" >> "$LOG"
       done_cnt=$((done_cnt+1))
+      done_files=$((done_files+1)); done_bytes=$((done_bytes+size))
       continue
     fi
 
     # 임시 이름(.part)으로 복사 → 크기 확인 → 제 이름으로 변경
     mkdir -p "$dest_dir"
-    if cp -p "$f" "$target.part" && [ "$(file_size "$target.part")" = "$size" ]; then
+    write_state copy "" "$base" "$target.part" "$size"
+    cp -p "$f" "$target.part" 2>/dev/null &
+    cp_pid=$!
+    wait "$cp_pid"; cp_ok=$?
+    if [ "$cancelled" -eq 1 ]; then   # 중단: 반쯤 복사된 파일을 지우고 멈춤
+      kill "$cp_pid" 2>/dev/null; wait "$cp_pid" 2>/dev/null
+      cp_pid=""
+      rm -f "$target.part"
+      card_fail=1
+      break
+    fi
+    cp_pid=""
+    if [ "$cp_ok" -eq 0 ] && [ "$(file_size "$target.part")" = "$size" ]; then
       mv "$target.part" "$target"
       echo "$key" >> "$LOG"
       case "$kind" in
@@ -202,7 +300,8 @@ for vol in /Volumes/*; do
       fail=$((fail+1))
       card_fail=1
     fi
-  done <<< "$result"
+    done_files=$((done_files+1)); done_bytes=$((done_bytes+size))
+  done <<< "${card_results[$i]}"
 
   # ---- 기준 시각 갱신 (실패 없을 때만, 뒤로 가지 않게) ----
   if [ "$card_fail" -eq 0 ] && [ "${c_max:-0}" -gt 0 ]; then
@@ -219,27 +318,43 @@ done
 
 # 결과 알림 (변수 바로 뒤에 한글이 올 땐 반드시 ${ } 로 감싸기)
 t="${SECONDS}초"
+[ "$SECONDS" -ge 60 ] && t="$((SECONDS / 60))분 $((SECONDS % 60))초"
 got="RAW ${raw} / JPG ${jpg}"
 [ "$heif" -gt 0 ] && got="${got} / HEIF ${heif}"
 got="${got} / 영상 ${vid}"
 [ "$unknown" -gt 0 ] && t="${t} · ⚠️ 모르는 형식 ${unknown}개는 안 가져옴 (${unknown_ext})"
+code=0
+phase="done"
+new_cnt=$((raw + jpg + heif + vid))
 if [ "$found_card" -eq 0 ]; then
-  echo "SD카드를 못 찾았어 (DCIM 폴더가 있는 드라이브가 없음)"
-  exit 1
+  msg="SD카드를 못 찾았어 (DCIM 폴더가 있는 드라이브가 없음)"; code=1
+elif [ "$cancelled" -eq 1 ]; then
+  msg="중단했어. ${got} 가져옴, 다시 실행하면 이어서 가져와 · ${t}"; code=1; phase="cancel"
 elif [ "$read_err" -eq 1 ]; then
-  echo "⚠️ 카드를 끝까지 못 읽었어. 포맷하지 말고 다시 실행해줘 (${got} 가져옴) · ${t}"
-  exit 1
+  msg="⚠️ 카드를 끝까지 못 읽었어. 포맷하지 말고 다시 실행해줘 (${got} 가져옴) · ${t}"; code=1; phase="fail"
 elif [ "$MODE" = "baseline" ]; then
-  echo "기록만: ${logged}개를 가져온 것으로 표시함 (이미 기록된 ${done_cnt}개) · ${t}"
+  msg="기록만: ${logged}개를 가져온 것으로 표시함 (이미 기록된 ${done_cnt}개) · ${t}"
 elif [ "$fail" -gt 0 ]; then
-  echo "${got} 가져옴, ${fail}개 실패. 다시 실행해줘 · ${t}"
-  exit 1
-elif [ $((raw + jpg + heif + vid)) -eq 0 ]; then
+  msg="${got} 가져옴, ${fail}개 실패. 다시 실행해줘 · ${t}"; code=1; phase="fail"
+elif [ "$new_cnt" -eq 0 ]; then
   if [ "$quick" -eq 1 ]; then
-    echo "새로 가져올 파일 없음 · ${t}"
+    msg="새로 가져올 파일 없음 · ${t}"
   else
-    echo "새로 가져올 파일 없음 (이미 ${done_cnt}개 가져옴) · ${t}"
+    msg="새로 가져올 파일 없음 (이미 ${done_cnt}개 가져옴) · ${t}"
   fi
 else
-  echo "${got} 가져옴 · ${t}"
+  msg="${got} 가져옴 · ${t}"
 fi
+
+# 복사를 했을 때만 상단바와 맥 알림에도 결과를 남긴다
+if [ "$copying" -eq 1 ]; then
+  write_state "$phase" "$msg" "" "" 0
+  case "$phase" in
+    done)   notify "✅ SD카드 가져오기 완료" "$msg" "Glass" ;;
+    cancel) ;;   # 직접 중단한 거라 알림은 생략
+    *)      notify "⚠️ SD카드 가져오기 확인 필요" "$msg" "Basso" ;;
+  esac
+  [ -x "$PROGRESS_BIN" ] || msg="${msg} · 상단바 표시는 sdprogress 빌드 필요"
+fi
+echo "$msg"
+exit $code
